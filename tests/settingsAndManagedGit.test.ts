@@ -72,6 +72,7 @@ describe('Settings and managed Git browser flows', () => {
   });
 
   afterEach(async () => {
+    if (page && !page.isClosed()) await page.unrouteAll({ behavior: 'ignoreErrors' });
     if (context) await context.close();
     if (server) await new Promise<void>((resolve) => server.close(() => resolve()));
     if (hub) await hub.close();
