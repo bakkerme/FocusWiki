@@ -81,6 +81,7 @@ export function extractLiveProseBlocks(doc: PmNode): LiveProseBlock[] {
     if (
       node.type.name === 'codeBlock' ||
       node.type.name === 'embedBlock' ||
+      node.type.name === 'mermaidBlock' ||
       node.type.name === 'rawMarkdownBlock'
     ) {
       return false;

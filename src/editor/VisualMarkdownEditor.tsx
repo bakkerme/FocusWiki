@@ -8,7 +8,7 @@ import {
 } from 'react';
 import { EditorContent, useEditor, type JSONContent } from '@tiptap/react';
 import { Extension } from '@tiptap/core';
-import { Plugin } from '@tiptap/pm/state';
+import { NodeSelection, Plugin } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import Image from '@tiptap/extension-image';
 import StarterKit from '@tiptap/starter-kit';
@@ -37,7 +37,8 @@ import {
   MessageSquarePlus,
   Quote,
   SquareCode,
-  Table as TableIcon
+  Table as TableIcon,
+  Workflow
 } from 'lucide-react';
 import type {
   CommentAnchor,
@@ -47,6 +48,7 @@ import type {
 } from '../../shared/types';
 import { createHeadingSlugger, resolveMarkdownLink, resolveRepoRelativePath, markdownToProseMirror, proseMirrorToMarkdown } from '../../shared/markdownCodec';
 import { EmbedBlockExtension } from './EmbedBlockExtension';
+import { DEFAULT_MERMAID_TEMPLATE, MermaidBlockExtension } from './MermaidBlockExtension';
 import {
   RawMarkdownBlockExtension,
   RawMarkdownInlineExtension
@@ -232,6 +234,7 @@ export const VisualMarkdownEditor = forwardRef<VisualEditorHandle, Props>(
         TaskList,
         TaskItem.configure({ nested: true }),
         EmbedBlockExtension,
+        MermaidBlockExtension,
         RawMarkdownBlockExtension,
         RawMarkdownInlineExtension,
         CommentHighlightExtension.configure({
@@ -376,7 +379,7 @@ export const VisualMarkdownEditor = forwardRef<VisualEditorHandle, Props>(
           : range.startContainer.parentElement;
       if (
         startElem?.closest(
-          '.embed-frame-wrapper, .preserved-raw-block, .selection-comment-popover, .focus-anchor-marker'
+          '.embed-frame-wrapper, .mermaid-block-wrapper, .preserved-raw-block, .selection-comment-popover, .focus-anchor-marker'
         )
       ) {
         return { anchor: null, rect: null };
@@ -730,6 +733,26 @@ export const VisualMarkdownEditor = forwardRef<VisualEditorHandle, Props>(
                 }
               >
                 <TableIcon size={15} />
+              </button>
+              <button
+                type="button"
+                className="tool-btn"
+                aria-label="Insert Mermaid diagram"
+                title="Insert Mermaid diagram"
+                onClick={() => {
+                  const insertNode = {
+                    type: 'mermaidBlock',
+                    attrs: { code: DEFAULT_MERMAID_TEMPLATE }
+                  };
+                  const { selection } = editor.state;
+                  if (selection instanceof NodeSelection) {
+                    editor.chain().focus().insertContentAt(selection.to, insertNode).run();
+                  } else {
+                    editor.chain().focus().insertContent(insertNode).run();
+                  }
+                }}
+              >
+                <Workflow size={15} />
               </button>
             </div>
 

@@ -343,6 +343,15 @@ export function markdownToProseMirror(markdown: string): ProseMirrorNode {
             });
             break;
           }
+          if (node.lang?.toLowerCase() === 'mermaid') {
+            out.push({
+              type: 'mermaidBlock',
+              attrs: {
+                code: node.value
+              }
+            });
+            break;
+          }
           out.push({
             type: 'codeBlock',
             attrs: { language: node.lang ?? null },
@@ -607,6 +616,14 @@ function convertPmBlocksToMdast(nodes: ProseMirrorNode[] | undefined): RootConte
           type: 'code',
           lang: node.attrs?.language ? String(node.attrs.language) : null,
           value
+        });
+        break;
+      }
+      case 'mermaidBlock': {
+        out.push({
+          type: 'code',
+          lang: 'mermaid',
+          value: String(node.attrs?.code ?? '')
         });
         break;
       }

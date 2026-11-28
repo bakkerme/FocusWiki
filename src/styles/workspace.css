@@ -1972,6 +1972,152 @@ summary:focus-visible,
   }
 }
 
+/* Mermaid Diagram Block */
+.mermaid-block-wrapper {
+  margin: 1.4rem 0;
+  border: 1px solid var(--line-border);
+  border-radius: 8px;
+  background: var(--surface-sheet);
+  font-family: var(--font-ui);
+  overflow: hidden;
+  max-width: 100%;
+}
+
+.mermaid-block-wrapper.is-edit-mode {
+  border-color: var(--line-strong);
+}
+
+.mermaid-block-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px 6px 13px;
+  border-bottom: 1px solid var(--line-border);
+  background: var(--surface-bar);
+}
+
+.mermaid-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mermaid-block-title {
+  font-size: 12.8px;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.mermaid-block-actions {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.mermaid-source-drawer {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line-border);
+  background: var(--surface-desk);
+}
+
+.mermaid-source-textarea {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  font-family: var(--font-code);
+  font-size: 12.5px;
+  line-height: 1.5;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--line-border);
+  background: var(--surface-sheet);
+  color: var(--ink-primary);
+  resize: vertical;
+  tab-size: 2;
+}
+
+.mermaid-source-textarea:focus {
+  outline: 2px solid var(--accent-border);
+  border-color: var(--accent-primary);
+}
+
+.prose-container .mermaid-source-readonly {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-x: auto;
+}
+
+.mermaid-error-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 13px;
+  background: var(--conflict-wash);
+  color: var(--conflict-garnet);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.mermaid-error-banner svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.mermaid-error-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mermaid-error-text span {
+  font-family: var(--font-code);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.mermaid-diagram-stage {
+  padding: 16px;
+  overflow-x: auto;
+  background: var(--surface-sheet);
+}
+
+.mermaid-svg-host {
+  display: flex;
+  justify-content: center;
+  min-width: 0;
+}
+
+.mermaid-svg-host svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+.mermaid-block-wrapper.is-actual-size .mermaid-svg-host {
+  display: block;
+}
+
+.mermaid-block-wrapper.is-actual-size .mermaid-svg-host svg {
+  width: var(--mermaid-natural-width, auto);
+  max-width: none !important;
+  height: auto;
+}
+
+.mermaid-loading-state {
+  padding: 20px 8px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}
+
 /* Preserved Raw Markdown Block */
 .preserved-raw-block {
   margin: 1rem 0;

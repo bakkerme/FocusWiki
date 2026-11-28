@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { extractProseBlocks } from '../shared/anchorResolver.js';
 import { markdownToProseMirror, proseMirrorToMarkdown } from '../shared/markdownCodec.js';
 
 describe('markdownCodec round-trip and preservation (Scenario 7)', () => {
@@ -131,5 +132,45 @@ Press <kbd>Alt+C</kbd> to comment on a selected clause[^design-note].
     ];
     const serializedAfterTableEdit = proseMirrorToMarkdown(pm, baseDoc);
     expect(serializedAfterTableEdit).toContain('Updated Owner');
+  });
+
+  it('parses mermaid fenced blocks into mermaidBlock, preserves untouched source, and excludes them from prose anchors', () => {
+    const mermaidBlock = [
+      '```mermaid',
+      'flowchart LR',
+      '    Internet((Internet)) --> Router["MikroTik router\\n192.168.88.1"]',
+      '    Router --> LAN["Main LAN\\n192.168.88.0/24"]',
+      '    Tailscale["Tailscale overlay"] -. HTTPS .-> Forgejo["Forgejo sidecar\\non ASUSTOR"]',
+      '```'
+    ].join('\n');
+
+    const baseDoc = `# Home Network\n\nOverview paragraph before diagram.\n\n${mermaidBlock}\n\nClosing notes.\n`;
+    const pm = markdownToProseMirror(baseDoc);
+
+    const mermaidNodes = (pm.content ?? []).filter((n) => n.type === 'mermaidBlock');
+    expect(mermaidNodes).toHaveLength(1);
+    expect(mermaidNodes[0].attrs?.code).toContain('MikroTik router\\n192.168.88.1');
+
+    // Prose anchor extraction must ignore diagram source
+    const proseBlocks = extractProseBlocks(pm);
+    expect(proseBlocks.map((b) => b.text).join('\n')).not.toContain('flowchart LR');
+    expect(proseBlocks.map((b) => b.text)).toContain('Overview paragraph before diagram.');
+
+    // Round-trip canonical and baseMarkdown preservation
+    const canonical = proseMirrorToMarkdown(pm);
+    expect(canonical).toContain(mermaidBlock);
+    expect(proseMirrorToMarkdown(markdownToProseMirror(canonical))).toBe(canonical);
+
+    // Edit surrounding prose while keeping diagram untouched
+    pm.content![1].content![0].text = 'Updated overview paragraph.';
+    const edited = proseMirrorToMarkdown(pm, baseDoc);
+    expect(edited).toContain('Updated overview paragraph.');
+    expect(edited).toContain(mermaidBlock);
+
+    // Case-insensitive language tag parses into mermaidBlock too
+    const upperFence = '```Mermaid\ngraph TD\n    A --> B\n```\n';
+    const upperPm = markdownToProseMirror(upperFence);
+    expect(upperPm.content?.[0].type).toBe('mermaidBlock');
+    expect(proseMirrorToMarkdown(upperPm, upperFence)).toBe(upperFence);
   });
 });
