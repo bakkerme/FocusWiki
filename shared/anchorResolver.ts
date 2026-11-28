@@ -74,6 +74,7 @@ export function extractProseBlocks(doc: ProseMirrorNode): ExtractedTextBlock[] {
     if (
       node.type === 'codeBlock' ||
       node.type === 'embedBlock' ||
+      node.type === 'mermaidBlock' ||
       node.type === 'rawMarkdownBlock' ||
       node.type === 'horizontalRule'
     ) {
