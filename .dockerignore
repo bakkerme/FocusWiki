@@ -18,3 +18,4 @@ config/projects.json
 # Portable runtime state and comment/conflict recovery metadata
 .focuswiki/
 .cairn/
+pentest/
