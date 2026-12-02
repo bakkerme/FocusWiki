@@ -14,3 +14,6 @@ config/projects.json
 # Portable runtime state and comment/conflict recovery metadata
 .focuswiki/
 .cairn/
+
+# Standalone pentest exported certificates / local state
+pentest/.state/
