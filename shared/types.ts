@@ -113,10 +113,33 @@ export interface EmbedAssetEntry {
   files: string[];
 }
 
+export interface GitBranchSummary {
+  name: string;
+  sha: string;
+  isCurrent: boolean;
+  isDefault: boolean;
+}
+
+export interface GitBranchesResult {
+  currentBranch: string;
+  defaultBranch: string;
+  branches: GitBranchSummary[];
+}
+
+export interface GitSwitchBranchResult {
+  switched: boolean;
+  previousBranch: string;
+  branch: string;
+  previousSha: string;
+  headSha: string;
+  status: ProjectGitStatus;
+}
+
 export type ProjectGitStatus = (
   | (GitRepoStatus & { state: 'ready'; checkedAt: string; changesTruncated: boolean })
   | (Omit<GitRepoStatus, 'isClean'> & { state: 'unmanaged' | 'pending' | 'unavailable'; isClean: null })
 ) & {
+  enrolledBranch?: string;
   fetchState?: 'pending' | 'current' | 'unavailable';
   fetchedAt?: string;
   lastError?: string;

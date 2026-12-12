@@ -2,7 +2,8 @@ import { createConnection } from 'node:net';
 import { enrollmentBinding, type EnrolledProject } from './enrollment.js';
 import {
   DEFAULT_GIT_SOCKET, GitRpcError, MAX_GIT_REQUEST_BYTES, MAX_GIT_RESPONSE_BYTES, readGitError,
-  type GitRequest, type GitStatuses, type GitUpdateResult, type ProposalInput, type ProposalReview, type PublishedProposal
+  type GitBranchesResult, type GitRequest, type GitStatuses, type GitSwitchBranchResult,
+  type GitUpdateResult, type ProposalInput, type ProposalReview, type PublishedProposal
 } from './gitProtocol.js';
 
 export class GitSocketClient {
@@ -18,6 +19,18 @@ export class GitSocketClient {
 
   update(project: EnrolledProject, actor: string, signal?: AbortSignal): Promise<GitUpdateResult> {
     return this.request({ verb: 'update', projectId: project.id, binding: enrollmentBinding(project), actor }, 65_000, signal);
+  }
+
+  branches(project: EnrolledProject, actor: string, signal?: AbortSignal): Promise<GitBranchesResult> {
+    return this.request({ verb: 'branches', projectId: project.id, binding: enrollmentBinding(project), actor }, 35_000, signal);
+  }
+
+  switchBranch(project: EnrolledProject, actor: string, branch: string, signal?: AbortSignal): Promise<GitSwitchBranchResult> {
+    return this.request(
+      { verb: 'switch_branch', projectId: project.id, binding: enrollmentBinding(project), actor, branch },
+      65_000,
+      signal
+    );
   }
 
   propose(project: EnrolledProject, actor: string, input: ProposalInput, signal?: AbortSignal): Promise<PublishedProposal> {

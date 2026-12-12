@@ -444,4 +444,137 @@ describe('Settings and managed Git browser flows', () => {
       expect(await dialog.getByRole('link').count()).toBe(0);
     }
   );
+
+  it('lists and switches branches including focuswiki/* inside the Git drawer and reloads the active document', async () => {
+    let activeBranch = 'main';
+    let headSha = SHA;
+    const switchRequests: unknown[] = [];
+
+    await page.route('**/api/projects', async (route) => {
+      const response = await route.fetch();
+      const { projects } = (await response.json()) as { projects: ProjectSummary[] };
+      await route.fulfill({
+        response,
+        json: {
+          projects: projects.map((project) => ({
+            ...project,
+            git: {
+              ...project.git,
+              state: 'ready',
+              branch: activeBranch,
+              enrolledBranch: 'main',
+              headSha,
+              headSubject: `Tip of ${activeBranch}`,
+              isClean: true,
+              changedFiles: [],
+              checkedAt: new Date().toISOString(),
+              changesTruncated: false,
+              fetchState: 'current',
+              ahead: 0,
+              behind: 0
+            }
+          }))
+        }
+      });
+    });
+
+    await page.route(DIFF_API, async (route) => {
+      const review = await getGitWorkingDiff(repoRoot);
+      await route.fulfill({
+        json: {
+          ...review,
+          reviewId: 'branch-review-1',
+          status: { ...review.status, branch: activeBranch, headSha }
+        }
+      });
+    });
+
+    await page.route(`${GIT_API}/branches`, async (route) => {
+      await route.fulfill({
+        json: {
+          currentBranch: activeBranch,
+          defaultBranch: 'main',
+          branches: [
+            { name: 'main', sha: SHA, isCurrent: activeBranch === 'main', isDefault: true },
+            { name: 'docs/v2', sha: '1111111111111111111111111111111111111111', isCurrent: activeBranch === 'docs/v2', isDefault: false },
+            { name: 'focuswiki/proposal-42', sha: '2222222222222222222222222222222222222222', isCurrent: activeBranch === 'focuswiki/proposal-42', isDefault: false }
+          ]
+        }
+      });
+    });
+
+    await page.route(`${GIT_API}/branch`, async (route) => {
+      const body = route.request().postDataJSON() as { branch: string };
+      switchRequests.push(body);
+      const prev = activeBranch;
+      activeBranch = body.branch;
+      headSha = body.branch === 'docs/v2'
+        ? '1111111111111111111111111111111111111111'
+        : '2222222222222222222222222222222222222222';
+      fs.writeFileSync(
+        path.join(repoRoot, 'README.md'),
+        `# Aurora Handbook (${activeBranch})\n\nLoaded from ${activeBranch}.\n`
+      );
+      execFileSync('git', ['add', 'README.md'], { cwd: repoRoot, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', `Simulate switch to ${activeBranch}`], { cwd: repoRoot, stdio: 'pipe' });
+      await route.fulfill({
+        json: {
+          switched: true,
+          previousBranch: prev,
+          branch: activeBranch,
+          previousSha: SHA,
+          headSha,
+          status: {
+            state: 'ready',
+            branch: activeBranch,
+            enrolledBranch: 'main',
+            headSha,
+            headSubject: `Tip of ${activeBranch}`,
+            isClean: true,
+            changedFiles: [],
+            checkedAt: new Date().toISOString(),
+            changesTruncated: false
+          }
+        }
+      });
+    });
+
+    await page.reload();
+    await page.waitForSelector('.ProseMirror h1');
+
+    // Topbar remains minimal (no inline select); branch switching lives in the Git drawer.
+    expect(await page.locator('.repo-topbar select').count()).toBe(0);
+
+    const dialog = await openGitReview();
+    const select = dialog.getByLabel('Select branch', { exact: true });
+    await select.waitFor();
+    const switchBtn = dialog.getByRole('button', { name: 'Switch branch', exact: true });
+    expect(await switchBtn.isDisabled()).toBe(true);
+
+    // Switch to a standard feature branch.
+    await select.selectOption('docs/v2');
+    expect(await switchBtn.isDisabled()).toBe(false);
+    await switchBtn.click();
+    await dialog.getByRole('status').filter({ hasText: 'Switched working copy to branch docs/v2' }).waitFor();
+    expect(switchRequests).toEqual([{ branch: 'docs/v2' }]);
+
+    // Switch to a focuswiki/* proposal branch too.
+    await select.selectOption('focuswiki/proposal-42');
+    await switchBtn.click();
+    await dialog.getByRole('status').filter({ hasText: 'Switched working copy to branch focuswiki/proposal-42' }).waitFor();
+    expect(switchRequests).toEqual([{ branch: 'docs/v2' }, { branch: 'focuswiki/proposal-42' }]);
+
+    // Close drawer and verify both topbar and document prose updated to the switched branch.
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'detached' });
+    expect(await page.locator('.git-branch-name').innerText()).toBe('focuswiki/proposal-42');
+    expect(await page.locator('.ProseMirror h1').innerText()).toBe('Aurora Handbook (focuswiki/proposal-42)');
+
+    // Dirty working tree disables Switch branch and shows a clear hint.
+    fs.appendFileSync(path.join(repoRoot, 'README.md'), '\nDirty edit.\n');
+    const dirtyDialog = await openGitReview();
+    await dirtyDialog.getByLabel('Select branch', { exact: true }).selectOption('main');
+    expect(await dirtyDialog.getByRole('button', { name: 'Switch branch', exact: true }).isDisabled()).toBe(true);
+    await dirtyDialog.getByText('Propose or discard local changes before switching branches.').waitFor();
+  });
 });

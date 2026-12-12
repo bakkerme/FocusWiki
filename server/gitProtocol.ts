@@ -1,7 +1,14 @@
 import { createHash } from 'node:crypto';
 import type { GitChangeReviewPayload } from '../shared/changeReview.js';
-import type { ProjectGitStatus } from '../shared/types.js';
-import { validProjectFile, validProjectId } from './enrollment.js';
+import type {
+  GitBranchesResult,
+  GitBranchSummary,
+  GitSwitchBranchResult,
+  ProjectGitStatus
+} from '../shared/types.js';
+import { validBranch, validProjectFile, validProjectId } from './enrollment.js';
+
+export type { GitBranchesResult, GitBranchSummary, GitSwitchBranchResult };
 
 export const DEFAULT_GIT_SOCKET = '/run/focuswiki/git.sock';
 export const MAX_GIT_REQUEST_BYTES = 128 * 1024;
@@ -53,18 +60,27 @@ export type GitRequest =
   | { verb: 'statuses' }
   | { verb: 'review'; projectId: string; binding: string; actor: string }
   | { verb: 'update'; projectId: string; binding: string; actor: string }
+  | { verb: 'branches'; projectId: string; binding: string; actor: string }
+  | { verb: 'switch_branch'; projectId: string; binding: string; actor: string; branch: string }
   | { verb: 'propose'; projectId: string; binding: string; actor: string; input: ProposalInput };
 
 export type GitStatuses = Record<string, ProjectGitStatus>;
-export type GitResult = GitStatuses | ProposalReview | PublishedProposal | GitUpdateResult;
+export type GitResult =
+  | GitStatuses
+  | ProposalReview
+  | PublishedProposal
+  | GitUpdateResult
+  | GitBranchesResult
+  | GitSwitchBranchResult;
 
 const failures = {
   git_unavailable: [503, 'Managed Git is unavailable. Try again later.'],
   git_not_ready: [503, 'The managed checkout is not ready.'],
   git_busy: [503, 'Managed Git is busy. Try again shortly.'],
   git_timeout: [504, 'The managed Git request timed out.'],
-  git_dirty_worktree: [409, 'Save or propose local changes before pulling upstream updates.'],
+  git_dirty_worktree: [409, 'Save or propose local changes before pulling upstream updates or switching branches.'],
   git_not_fast_forward: [409, 'Upstream history cannot be fast-forwarded cleanly.'],
+  git_branch_not_found: [404, 'The requested branch was not found on the remote repository.'],
   proposal_auth_required: [403, 'Verified proposal authorization is required.'],
   proposal_unavailable: [503, 'Git proposals are unavailable.'],
   invalid_git_request: [400, 'Invalid managed Git request.'],
@@ -125,8 +141,23 @@ export function parseProposalInput(input: unknown): ProposalInput {
   return { reviewId: value.reviewId, message: value.message, paths: value.paths };
 }
 
+export function parseSwitchBranchInput(input: unknown): { branch: string } {
+  const value = input as { branch?: unknown } | null;
+  if (!value || typeof value !== 'object' || !exactKeys(value, ['branch']) || !validBranch(value.branch)) {
+    throw new GitRpcError('invalid_git_request');
+  }
+  return { branch: value.branch };
+}
+
 export function parseGitRequest(raw: Buffer): GitRequest {
-  const value = JSON.parse(raw.toString('utf8')) as { verb?: unknown; projectId?: unknown; binding?: unknown; actor?: unknown; input?: unknown } | null;
+  const value = JSON.parse(raw.toString('utf8')) as {
+    verb?: unknown;
+    projectId?: unknown;
+    binding?: unknown;
+    actor?: unknown;
+    input?: unknown;
+    branch?: unknown;
+  } | null;
   if (value && typeof value === 'object') {
     if (value.verb === 'statuses' && exactKeys(value, ['verb'])) return { verb: 'statuses' };
     if (validProjectId(value.projectId) && typeof value.binding === 'string' &&
@@ -136,6 +167,19 @@ export function parseGitRequest(raw: Buffer): GitRequest {
       }
       if (value.verb === 'update' && exactKeys(value, ['verb', 'projectId', 'binding', 'actor'])) {
         return { verb: 'update', projectId: value.projectId, binding: value.binding, actor: value.actor };
+      }
+      if (value.verb === 'branches' && exactKeys(value, ['verb', 'projectId', 'binding', 'actor'])) {
+        return { verb: 'branches', projectId: value.projectId, binding: value.binding, actor: value.actor };
+      }
+      if (value.verb === 'switch_branch' && exactKeys(value, ['verb', 'projectId', 'binding', 'actor', 'branch']) &&
+          validBranch(value.branch)) {
+        return {
+          verb: 'switch_branch',
+          projectId: value.projectId,
+          binding: value.binding,
+          actor: value.actor,
+          branch: value.branch
+        };
       }
       if (value.verb === 'propose' && exactKeys(value, ['verb', 'projectId', 'binding', 'actor', 'input'])) {
         return { verb: 'propose', projectId: value.projectId, binding: value.binding, actor: value.actor, input: parseProposalInput(value.input) };

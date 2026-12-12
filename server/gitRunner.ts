@@ -192,6 +192,12 @@ export async function startGitRunner(options: {
       if (request.verb === 'update') {
         return project.update(jobSignal);
       }
+      if (request.verb === 'branches') {
+        return project.listBranches(jobSignal);
+      }
+      if (request.verb === 'switch_branch') {
+        return project.switchBranch(request.branch, jobSignal);
+      }
       let ctx;
       try { ctx = project.proposalContext(); } catch { throw new GitRpcError('git_not_ready'); }
       jobSignal.throwIfAborted();
@@ -271,7 +277,13 @@ export async function startGitRunner(options: {
         return send({ ok: false, error: 'invalid_git_request' });
       }
       chunks.length = 0;
-      const limit = request.verb === 'propose' ? 85_000 : request.verb === 'update' ? 60_000 : 25_000;
+      const limit = request.verb === 'propose'
+        ? 85_000
+        : request.verb === 'update' || request.verb === 'switch_branch'
+          ? 60_000
+          : request.verb === 'branches'
+            ? 30_000
+            : 25_000;
       const deadline = AbortSignal.timeout(limit);
       const signal = AbortSignal.any([disconnect.signal, deadline]);
       const expired = () => {

@@ -102,7 +102,7 @@ function canonicalRemote(value: unknown, provider: GitProvider): string | undefi
   return `${parsed.origin.toLowerCase()}/${owner.toLowerCase()}/${repo.toLowerCase()}.git`;
 }
 
-function validBranch(value: unknown): value is string {
+export function validBranch(value: unknown): value is string {
   return typeof value === 'string' && value === value.trim() && /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$/.test(value) &&
     !value.includes('..') && !value.endsWith('.') && value !== 'HEAD' &&
     value.split('/').every((part) => part && !part.startsWith('.') && !part.endsWith('.lock'));

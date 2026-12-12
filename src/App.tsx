@@ -1704,6 +1704,14 @@ export function App() {
           activeDocPath={activeDocPath}
           onClose={() => setGitModalOpen(false)}
           onStatusChanged={refreshProjects}
+          onWorkingTreeChanged={async () => {
+            const list = await refreshProjects();
+            const updatedProject = list.find((p) => p.id === activeProjectIdRef.current);
+            if (updatedProject) {
+              await openProjectSummary(updatedProject, activeDocPathRef.current);
+              setEmbedReloadToken((n) => n + 1);
+            }
+          }}
         />
       )}
 

@@ -376,6 +376,22 @@ describe('proposal worker', () => {
     expect((await publishProposal(ctx, input)).url).toBe(pullRequestUrl);
   });
 
+  it('allows reviewing against a checked-out focuswiki/* base branch, but rejects self-targeting', async () => {
+    draft();
+    const otherProposalBase = 'focuswiki/earlier-proposal';
+    origin('update-ref', `refs/heads/${otherProposalBase}`, base);
+    git('branch', otherProposalBase, base);
+    git('symbolic-ref', 'HEAD', `refs/heads/${otherProposalBase}`);
+
+    const review = await reviewProposal(ctx);
+    expect(review.files.map((file) => file.path)).toEqual(['Guide.md', 'New.md']);
+
+    // Self-targeting (HEAD === ctx.branch) is rejected before touching remote.
+    git('branch', ctx.branch, base);
+    git('symbolic-ref', 'HEAD', `refs/heads/${ctx.branch}`);
+    await expect(reviewProposal(ctx)).rejects.toThrow(/Invalid managed base branch/);
+  });
+
   it('does not overwrite a proposal branch created before Git advertises refs', async () => {
     draft();
     const review = await reviewProposal(ctx);

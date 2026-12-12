@@ -27,7 +27,13 @@ import {
   resolveSafeProjectFilePath
 } from './pathGuard.js';
 import { GitSocketClient } from './gitSocketClient.js';
-import { GitRpcError, parseProposalInput, validProposalActor, type GitStatuses } from './gitProtocol.js';
+import {
+  GitRpcError,
+  parseProposalInput,
+  parseSwitchBranchInput,
+  validProposalActor,
+  type GitStatuses
+} from './gitProtocol.js';
 import {
   CommentNotFoundError,
   addCommentReply,
@@ -35,7 +41,7 @@ import {
   readCommentSidecar,
   updateCommentStatus
 } from './commentStore.js';
-import { watchEnrollmentFile, type EnrollmentWatchHandle } from './enrollment.js';
+import { validBranch, watchEnrollmentFile, type EnrollmentWatchHandle } from './enrollment.js';
 import { ProjectRegistry, hasWorkingTree, unavailableGitStatus } from './projectRegistry.js';
 import { ProjectWatcherHub, type WatcherHubOptions } from './watcher.js';
 import { BROWSE_LIMITS, SEARCH_LIMITS, ScanBudget, listConflictCopies, scanRepository, searchRepositories } from './repositoryScan.js';
@@ -193,7 +199,14 @@ export function createHubApp(options: HubAppOptions): HubAppInstance {
       watcherHub.retryFailedProject(project);
     }
     const status = Object.hasOwn(statuses, project.id) ? statuses[project.id] : undefined;
-    const git = enrollment && status?.branch === enrollment.branch && status.remoteUrl === enrollment.remote &&
+    const branchMatches = Boolean(
+      enrollment &&
+      status &&
+      (status.enrolledBranch !== undefined
+        ? status.enrolledBranch === enrollment.branch && validBranch(status.branch)
+        : status.branch === enrollment.branch)
+    );
+    const git = enrollment && branchMatches && status?.remoteUrl === enrollment.remote &&
       (status.state !== 'ready' || hasFiles)
       ? status
       : {
@@ -714,6 +727,43 @@ export function createHubApp(options: HubAppOptions): HubAppInstance {
       if (!res.destroyed) {
         res.setHeader('Cache-Control', 'no-store');
         res.json(review);
+      }
+    } catch (err) {
+      if (!res.destroyed) next(err);
+    }
+  });
+
+  app.head('/api/projects/:projectId/git/branches', (_req, res) => {
+    res.setHeader('Allow', 'GET');
+    res.sendStatus(405);
+  });
+
+  app.get('/api/projects/:projectId/git/branches', requireManagedProject, proposalAuth, requireProposalActor, async (req, res, next) => {
+    try {
+      const project = registry.managed(req.params.projectId)!;
+      const result = await untilDisconnect(res, (signal) => gitClient.branches(project, res.locals.proposalActor, signal));
+      if (!res.destroyed) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.json(result);
+      }
+    } catch (err) {
+      if (!res.destroyed) next(err);
+    }
+  });
+
+  app.post('/api/projects/:projectId/git/branch', requireManagedProject, proposalAuth, requireProposalActor, async (req, res, next) => {
+    try {
+      const project = registry.managed(req.params.projectId)!;
+      const input = parseSwitchBranchInput(req.body);
+      const result = await untilDisconnect(res, (signal) =>
+        gitClient.switchBranch(project, res.locals.proposalActor, input.branch, signal)
+      );
+      if (result.switched) {
+        watcherHub.broadcast({ type: 'projects:updated', reason: 'updated', at: new Date().toISOString() });
+      }
+      if (!res.destroyed) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.json(result);
       }
     } catch (err) {
       if (!res.destroyed) next(err);

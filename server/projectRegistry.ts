@@ -137,6 +137,7 @@ export function unavailableGitStatus(
   return {
     state: project ? state : 'unmanaged',
     branch: project?.branch ?? '',
+    ...(project ? { enrolledBranch: project.branch } : {}),
     remoteUrl: project?.remote ?? null,
     headSha: '',
     headSubject: '',

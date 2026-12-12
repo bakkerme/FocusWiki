@@ -157,7 +157,9 @@ export function createHttpSecurity(options: { allowedHosts?: string[]; serveAcce
   if (options.serveAccess) {
     security.use(createServeAccess(options.serveAccess));
     security.get('/api/projects/:projectId/git/diff', proposalAuth);
+    security.get('/api/projects/:projectId/git/branches', proposalAuth);
     security.post('/api/projects/:projectId/git/update', proposalAuth);
+    security.post('/api/projects/:projectId/git/branch', proposalAuth);
     security.post('/api/projects/:projectId/git/propose', proposalAuth);
   }
   return security;
@@ -175,9 +177,9 @@ export function createExpensiveRequestLimiter(options: RateLimitOptions = {}): R
   const windowMs = positive(options.windowMs ?? Number(process.env.FOCUSWIKI_RATE_LIMIT_WINDOW_MS ?? 60000), 60000);
   const peers = new Map<string, number[]>();
   return (req, res, next) => {
-    const read = ['GET', 'HEAD'].includes(req.method) && /^\/api\/(?:search|projects|projects\/[^/]+\/git\/diff)\/?$/i.test(req.path);
+    const read = ['GET', 'HEAD'].includes(req.method) && /^\/api\/(?:search|projects|projects\/[^/]+\/git\/(?:diff|branches))\/?$/i.test(req.path);
     const write = req.method === 'POST' && /^\/api\/(?:projects\/(?:inspect-local|inspect-remote|import)|(?:settings\/)?credentials\/test|projects\/[^/]+\/git\/(?:fetch|pull))\/?$/i.test(req.path);
-    if (!read && !write && !(req.method === 'POST' && /^\/api\/projects\/[^/]+\/git\/(?:propose|update)\/?$/i.test(req.path))) {
+    if (!read && !write && !(req.method === 'POST' && /^\/api\/projects\/[^/]+\/git\/(?:propose|update|branch)\/?$/i.test(req.path))) {
       next();
       return;
     }
