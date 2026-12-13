@@ -2826,6 +2826,58 @@ textarea.markdown-source-editor.is-wrapped {
   color: var(--ink-secondary);
 }
 
+.change-review-branch-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--line-border);
+  background: var(--surface-panel);
+  flex-shrink: 0;
+}
+
+.change-branch-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+
+.change-branch-select {
+  flex: 1 1 220px;
+  min-width: 160px;
+  max-width: 420px;
+  height: 32px;
+  padding: 0 28px 0 10px;
+  font-family: var(--font-code);
+  font-size: 12.5px;
+}
+
+.change-branch-refresh-btn {
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+}
+
+.change-branch-error,
+.change-branch-hint {
+  flex: 1 1 100%;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.change-branch-error {
+  color: var(--danger);
+}
+
+.change-branch-hint {
+  color: var(--ink-secondary);
+}
+
 .change-review-banner {
   flex-shrink: 0;
   flex-wrap: wrap;
@@ -3577,8 +3629,13 @@ textarea.markdown-source-editor.is-wrapped {
 
 @media (max-width: 600px) {
   .change-review-header,
+  .change-review-branch-bar,
   .change-proposal-footer {
     padding-inline: 12px;
+  }
+
+  .change-branch-select {
+    max-width: none;
   }
 
   .change-review-header {

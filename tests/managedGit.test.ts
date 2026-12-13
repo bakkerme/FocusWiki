@@ -25,9 +25,14 @@ vi.mock('node:child_process', async (importOriginal) => {
     ...actual,
     spawn(command: string, args: string[], options: Parameters<typeof actual.spawn>[2] & { env?: NodeJS.ProcessEnv }) {
       const fetchIndex = args.indexOf('fetch');
-      if (command !== '/usr/bin/git' || fetchIndex < 0) return actual.spawn(command, args, options);
+      const lsRemoteIndex = args.indexOf('ls-remote');
+      if (command !== '/usr/bin/git' || (fetchIndex < 0 && lsRemoteIndex < 0)) {
+        return actual.spawn(command, args, options);
+      }
 
-      const remote = args[fetchIndex + 6];
+      const cmdIndex = fetchIndex >= 0 ? fetchIndex : lsRemoteIndex;
+      const remoteOffset = fetchIndex >= 0 ? 6 : 3;
+      const remote = args[cmdIndex + remoteOffset];
       const allowed = new Set([
         'https://github.com/fictional-observatory/amber-wiki.git',
         'https://git.invalid.ts.net/fictional-lan/lan-docs.git'
@@ -40,10 +45,12 @@ vi.mock('node:child_process', async (importOriginal) => {
       expect(options.env?.GIT_CONFIG_VALUE_0).toBe('Authorization: Basic ' +
         Buffer.from('x-access-token:fictional-read-token').toString('base64'));
       expect(args.join(' ')).not.toContain('fictional-read-token');
-      fixture.fetches.push(args);
-      fixture.fetchEnvs.push({ ...options.env });
-      const localArgs = [...args.slice(0, fetchIndex), '-c', 'protocol.file.allow=always', ...args.slice(fetchIndex)];
-      localArgs[fetchIndex + 8] = fixture.source;
+      if (fetchIndex >= 0) {
+        fixture.fetches.push(args);
+        fixture.fetchEnvs.push({ ...options.env });
+      }
+      const localArgs = [...args.slice(0, cmdIndex), '-c', 'protocol.file.allow=always', ...args.slice(cmdIndex)];
+      localArgs[cmdIndex + remoteOffset + 2] = fixture.source;
       const env = { ...options.env };
       delete env.GIT_CONFIG_COUNT;
       delete env.GIT_CONFIG_KEY_0;
@@ -896,6 +903,228 @@ describe('managed Git service', () => {
       expect(projectsRes.body.projects[0].git.lastError).toContain('bound to branch "master", not "main"');
     }, { timeout: 10_000 });
     expect(fs.readFileSync(path.join(workTree, 'README.md'), 'utf8')).toBe('# Uncommitted draft\n');
+  });
+
+  it('lists all remote branches including focuswiki/*, switches branches safely, persists across restarts, and enforces safety guards', async () => {
+    const mainHead = upstream();
+    fs.writeFileSync(path.join(fixture.source, '.gitignore'), 'local-ignored.md\n');
+    git(fixture.source, ['add', '.gitignore']);
+    git(fixture.source, ['commit', '-m', 'Add gitignore']);
+    const mainWithIgnore = git(fixture.source, ['rev-parse', 'HEAD']);
+
+    // Create feature branch docs/v2 with a new doc and an updated README.
+    git(fixture.source, ['checkout', '-b', 'docs/v2']);
+    fs.writeFileSync(path.join(fixture.source, 'README.md'), '# Amber Observatory (v2 branch)\n');
+    fs.writeFileSync(path.join(fixture.source, 'v2-guide.md'), '# V2 Guide\n');
+    git(fixture.source, ['add', 'README.md', 'v2-guide.md']);
+    git(fixture.source, ['commit', '-m', 'Add v2 branch docs']);
+    const v2Head = git(fixture.source, ['rev-parse', 'HEAD']);
+
+    // Create a focuswiki/* proposal branch.
+    git(fixture.source, ['checkout', '-b', 'focuswiki/existing-proposal', mainWithIgnore]);
+    fs.writeFileSync(path.join(fixture.source, 'README.md'), '# Amber Observatory (proposal draft)\n');
+    git(fixture.source, ['add', 'README.md']);
+    git(fixture.source, ['commit', '-m', 'Existing proposal draft']);
+    const proposalHead = git(fixture.source, ['rev-parse', 'HEAD']);
+
+    // Create a branch containing a forbidden symlink.
+    git(fixture.source, ['checkout', '-b', 'bad-symlink', mainWithIgnore]);
+    fs.symlinkSync('README.md', path.join(fixture.source, 'evil-link.md'));
+    git(fixture.source, ['add', 'evil-link.md']);
+    git(fixture.source, ['commit', '-m', 'Add symlink']);
+
+    // Create a branch that force-tracks local-ignored.md to test ignored-file collision guard.
+    git(fixture.source, ['checkout', '-b', 'collides-ignored', mainWithIgnore]);
+    fs.writeFileSync(path.join(fixture.source, 'local-ignored.md'), '# Overwrite ignored\n');
+    git(fixture.source, ['add', '-f', 'local-ignored.md']);
+    git(fixture.source, ['commit', '-m', 'Track ignored file']);
+
+    git(fixture.source, ['checkout', 'main']);
+
+    const service = companion(mainWithIgnore);
+    const client = await start(service);
+    await vi.waitFor(async () => {
+      expect((await client.statuses()).amber).toMatchObject({
+        state: 'ready',
+        branch: 'main',
+        enrolledBranch: 'main',
+        headSha: mainWithIgnore,
+        isClean: true
+      });
+    }, { timeout: 10_000 });
+    expect(mainHead).not.toBe(mainWithIgnore);
+
+    // Unauthorized access is rejected on both GET /git/branches and POST /git/branch.
+    const unauthorized = app('deny');
+    await request(unauthorized.app).get('/api/projects/amber/git/branches').expect(403);
+    await request(unauthorized.app).post('/api/projects/amber/git/branch').send({ branch: 'docs/v2' }).expect(403);
+    await unauthorized.close();
+
+    hub = app('allow');
+
+    // 1. List remote branches: default first, regular branches next, focuswiki/* last.
+    const listRes = await request(hub.app)
+      .get('/api/projects/amber/git/branches')
+      .expect('Cache-Control', 'no-store')
+      .expect(200);
+    expect(listRes.body).toMatchObject({
+      currentBranch: 'main',
+      defaultBranch: 'main'
+    });
+    expect(listRes.body.branches.map((b: { name: string }) => b.name)).toEqual([
+      'main',
+      'bad-symlink',
+      'collides-ignored',
+      'docs/v2',
+      'focuswiki/existing-proposal'
+    ]);
+    expect(listRes.body.branches[0]).toEqual({
+      name: 'main',
+      sha: mainWithIgnore,
+      isCurrent: true,
+      isDefault: true
+    });
+
+    // 2. Reject invalid branch inputs and nonexistent remote branch.
+    for (const body of [{ branch: '' }, { branch: '../main' }, { branch: '-evil' }, { branch: 'docs/v2', extra: true }]) {
+      await request(hub.app).post('/api/projects/amber/git/branch').send(body).expect(400);
+    }
+    await request(hub.app)
+      .post('/api/projects/amber/git/branch')
+      .send({ branch: 'does-not-exist' })
+      .expect(404)
+      .expect(({ body }) => {
+        expect(body.error).toBe('git_branch_not_found');
+      });
+
+    // 3. Reject switching to a branch containing a forbidden symlink.
+    await request(hub.app)
+      .post('/api/projects/amber/git/branch')
+      .send({ branch: 'bad-symlink' })
+      .expect(503)
+      .expect(({ body }) => {
+        expect(body.error).toBe('git_not_ready');
+      });
+    expect(fs.existsSync(path.join(workTree, 'evil-link.md'))).toBe(false);
+
+    // 4. Reject switching when working tree is dirty.
+    fs.writeFileSync(path.join(workTree, 'README.md'), '# Uncommitted draft\n');
+    await request(hub.app)
+      .post('/api/projects/amber/git/branch')
+      .send({ branch: 'docs/v2' })
+      .expect(409)
+      .expect(({ body }) => {
+        expect(body.error).toBe('git_dirty_worktree');
+      });
+    expect(fs.readFileSync(path.join(workTree, 'README.md'), 'utf8')).toBe('# Uncommitted draft\n');
+    fs.writeFileSync(path.join(workTree, 'README.md'), '# Amber Observatory\n');
+
+    // 5. Reject switching when target branch collides with an ignored local file.
+    fs.writeFileSync(path.join(workTree, 'local-ignored.md'), '# Keep local ignored file\n');
+    await request(hub.app)
+      .post('/api/projects/amber/git/branch')
+      .send({ branch: 'collides-ignored' })
+      .expect(409)
+      .expect(({ body }) => {
+        expect(body.error).toBe('git_dirty_worktree');
+      });
+    expect(fs.readFileSync(path.join(workTree, 'local-ignored.md'), 'utf8')).toBe('# Keep local ignored file\n');
+
+    // 6. Preserve internal .focuswiki/ metadata and switch cleanly to docs/v2.
+    fs.mkdirSync(path.join(workTree, '.focuswiki'), { recursive: true });
+    fs.writeFileSync(path.join(workTree, '.focuswiki', 'recovery.md'), '# Keep recovery\n');
+    const switchV2 = await request(hub.app)
+      .post('/api/projects/amber/git/branch')
+      .send({ branch: 'docs/v2' })
+      .expect('Cache-Control', 'no-store')
+      .expect(200);
+    expect(switchV2.body).toMatchObject({
+      switched: true,
+      previousBranch: 'main',
+      branch: 'docs/v2',
+      previousSha: mainWithIgnore,
+      headSha: v2Head,
+      status: { state: 'ready', branch: 'docs/v2', enrolledBranch: 'main', headSha: v2Head, isClean: true }
+    });
+    expect(fs.readFileSync(path.join(workTree, 'README.md'), 'utf8')).toBe('# Amber Observatory (v2 branch)\n');
+    expect(fs.readFileSync(path.join(workTree, 'v2-guide.md'), 'utf8')).toBe('# V2 Guide\n');
+    expect(fs.readFileSync(path.join(workTree, '.focuswiki', 'recovery.md'), 'utf8')).toBe('# Keep recovery\n');
+    expect(fs.readFileSync(path.join(workTree, 'local-ignored.md'), 'utf8')).toBe('# Keep local ignored file\n');
+    expect(git(gitDir, ['--git-dir=.', 'symbolic-ref', 'HEAD'])).toBe('refs/heads/docs/v2');
+
+    // /api/projects reflects the switched branch and updated docs list while keeping state ready.
+    const projectsAfterV2 = await request(hub.app).get('/api/projects').expect(200);
+    expect(projectsAfterV2.body.projects[0].git).toMatchObject({
+      state: 'ready',
+      branch: 'docs/v2',
+      enrolledBranch: 'main',
+      headSha: v2Head
+    });
+    expect(projectsAfterV2.body.projects[0].docs.map((d: { path: string }) => d.path).sort()).toEqual([
+      'README.md',
+      'local-ignored.md',
+      'v2-guide.md'
+    ]);
+
+    // Diff review reports the switched branch.
+    const diffV2 = await request(hub.app).get('/api/projects/amber/git/diff').expect(200);
+    expect(diffV2.body.status.branch).toBe('docs/v2');
+
+    // Pulling latest updates the switched branch (docs/v2), not main.
+    git(fixture.source, ['checkout', 'docs/v2']);
+    fs.writeFileSync(path.join(fixture.source, 'v2-guide.md'), '# V2 Guide Updated\n');
+    git(fixture.source, ['add', 'v2-guide.md']);
+    git(fixture.source, ['commit', '-m', 'Advance docs/v2']);
+    const v2Next = git(fixture.source, ['rev-parse', 'HEAD']);
+    git(fixture.source, ['checkout', 'main']);
+
+    const pullV2 = await request(hub.app).post('/api/projects/amber/git/update').expect(200);
+    expect(pullV2.body).toMatchObject({
+      updated: true,
+      previousSha: v2Head,
+      headSha: v2Next,
+      status: { state: 'ready', branch: 'docs/v2', headSha: v2Next, isClean: true }
+    });
+    expect(fs.readFileSync(path.join(workTree, 'v2-guide.md'), 'utf8')).toBe('# V2 Guide Updated\n');
+
+    // 7. Switch to a focuswiki/* proposal branch and verify v2-guide.md is cleanly removed.
+    const switchProposal = await request(hub.app)
+      .post('/api/projects/amber/git/branch')
+      .send({ branch: 'focuswiki/existing-proposal' })
+      .expect(200);
+    expect(switchProposal.body).toMatchObject({
+      switched: true,
+      previousBranch: 'docs/v2',
+      branch: 'focuswiki/existing-proposal',
+      headSha: proposalHead
+    });
+    expect(fs.readFileSync(path.join(workTree, 'README.md'), 'utf8')).toBe('# Amber Observatory (proposal draft)\n');
+    expect(fs.existsSync(path.join(workTree, 'v2-guide.md'))).toBe(false);
+
+    // Switching to the already-active branch is a clean no-op.
+    const noopSwitch = await request(hub.app)
+      .post('/api/projects/amber/git/branch')
+      .send({ branch: 'focuswiki/existing-proposal' })
+      .expect(200);
+    expect(noopSwitch.body).toMatchObject({
+      switched: false,
+      previousBranch: 'focuswiki/existing-proposal',
+      branch: 'focuswiki/existing-proposal',
+      headSha: proposalHead
+    });
+
+    // 8. Active branch persists across worker restart.
+    await runner?.close();
+    const restarted = await start(service);
+    await vi.waitFor(async () => {
+      expect((await restarted.statuses()).amber).toMatchObject({
+        state: 'ready',
+        branch: 'focuswiki/existing-proposal',
+        enrolledBranch: 'main',
+        headSha: proposalHead,
+        isClean: true
+      });
+    }, { timeout: 10_000 });
   });
 });
 

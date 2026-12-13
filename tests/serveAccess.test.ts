@@ -155,6 +155,29 @@ describe('Tailscale Serve access', () => {
       headers: { 'Tailscale-User-Login': reader, 'X-Proposal-Actor': publisher }
     });
     expect(reviewActor).toBe(reader);
+    expect(await send(socketPath, '/api/projects/fictional/git/branches', {
+      headers: { 'Tailscale-User-Login': reader }
+    })).toMatchObject({ status: 404 });
+    expect(await send(socketPath, '/api/projects/fictional/git/branches')).toMatchObject({
+      status: 401,
+      body: '{"error":"identity_required"}'
+    });
+  });
+
+  it('requires exact origin and publisher permission for branch switches', async () => {
+    const route = '/api/projects/fictional/git/branch';
+    expect(await send(socketPath, route, {
+      method: 'POST',
+      headers: { 'Tailscale-User-Login': publisher }
+    })).toMatchObject({ status: 403, body: '{"error":"csrf_blocked"}' });
+    expect(await send(socketPath, route, {
+      method: 'POST',
+      headers: { Origin: origin, 'Sec-Fetch-Site': 'same-origin', 'Tailscale-User-Login': reader }
+    })).toMatchObject({ status: 403, body: '{"error":"publisher_required"}' });
+    expect(await send(socketPath, route, {
+      method: 'POST',
+      headers: { Origin: origin, 'Sec-Fetch-Site': 'same-origin', 'Tailscale-User-Login': publisher }
+    })).toMatchObject({ status: 404 });
   });
 
   it('requires same origin for other writes without making editing publisher-only', async () => {

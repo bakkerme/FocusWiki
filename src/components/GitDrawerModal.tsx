@@ -23,7 +23,12 @@ import type {
   InertReviewBlock,
   MarkdownReviewEntry
 } from '../../shared/changeReview';
-import type { ProjectSummary } from '../../shared/types';
+import type {
+  GitBranchesResult,
+  GitBranchSummary,
+  GitSwitchBranchResult,
+  ProjectSummary
+} from '../../shared/types';
 import { hasWorkingTreeStatus, managedGitLabel, workingTreeLabel, type ProjectGitStatusView } from '../utils/gitStatus';
 import { useModalOverlayFocus } from '../utils/overlayModal';
 
@@ -32,6 +37,7 @@ interface Props {
   activeDocPath?: string;
   onClose: () => void;
   onStatusChanged: () => Promise<unknown>;
+  onWorkingTreeChanged?: () => Promise<unknown>;
 }
 
 type ReviewResponse = GitChangeReviewPayload & { reviewId?: string };
@@ -418,7 +424,20 @@ function pullRequestLink(value: unknown): string | null {
   }
 }
 
-export function GitDrawerModal({ project, activeDocPath, onClose, onStatusChanged }: Props) {
+function formatBranchOptionLabel(branch: GitBranchSummary): string {
+  const tags: string[] = [];
+  if (branch.isCurrent) tags.push('current');
+  if (branch.isDefault) tags.push('default');
+  return tags.length > 0 ? `${branch.name} (${tags.join(', ')})` : branch.name;
+}
+
+export function GitDrawerModal({
+  project,
+  activeDocPath,
+  onClose,
+  onStatusChanged,
+  onWorkingTreeChanged
+}: Props) {
   const modalRef = useRef<HTMLDivElement | null>(null);
   const [loading, setLoading] = useState(true);
   const [review, setReview] = useState<ReviewResponse | null>(null);
@@ -430,14 +449,21 @@ export function GitDrawerModal({ project, activeDocPath, onClose, onStatusChange
   const publishingRef = useRef(false);
   const [updating, setUpdating] = useState(false);
   const updatingRef = useRef(false);
+  const [switchingBranch, setSwitchingBranch] = useState(false);
+  const switchingBranchRef = useRef(false);
+  const [branchesLoading, setBranchesLoading] = useState(false);
+  const [branchesData, setBranchesData] = useState<GitBranchesResult | null>(null);
+  const [branchesError, setBranchesError] = useState<string | null>(null);
+  const [targetBranch, setTargetBranch] = useState(project.git.branch || '');
   const [updateNotice, setUpdateNotice] = useState<string | null>(null);
   const [retry, setRetry] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [published, setPublished] = useState<{ sha: string; url: string | null } | null>(null);
   const gitUrl = `/api/projects/${encodeURIComponent(project.id)}/git`;
+  const isManagedReady = project.git.state === 'ready';
 
   function dismiss() {
-    if (!publishingRef.current && !updatingRef.current) onClose();
+    if (!publishingRef.current && !updatingRef.current && !switchingBranchRef.current) onClose();
   }
 
   useModalOverlayFocus({
@@ -479,17 +505,43 @@ export function GitDrawerModal({ project, activeDocPath, onClose, onStatusChange
     }
   }, [activeDocPath, gitUrl]);
 
+  const loadBranches = useCallback(async (signal?: AbortSignal) => {
+    if (!isManagedReady) return;
+    setBranchesLoading(true);
+    setBranchesError(null);
+    try {
+      const response = await fetch(`${gitUrl}/branches`, { cache: 'no-store', signal });
+      if (!response.ok) {
+        const data = (await response.json().catch(() => null)) as { message?: string } | null;
+        throw new Error(data?.message || `Unable to load remote branches (${response.status}).`);
+      }
+      const data = (await response.json()) as GitBranchesResult;
+      if (signal?.aborted) return;
+      setBranchesData(data);
+      setTargetBranch(data.currentBranch);
+    } catch (err) {
+      if (!signal?.aborted) {
+        setBranchesError(err instanceof Error ? err.message : 'Unable to load remote branches.');
+      }
+    } finally {
+      if (!signal?.aborted) setBranchesLoading(false);
+    }
+  }, [gitUrl, isManagedReady]);
+
   useEffect(() => {
     const controller = new AbortController();
     void loadReview(controller.signal);
+    if (isManagedReady) {
+      void loadBranches(controller.signal);
+    }
     return () => controller.abort();
-  }, [loadReview]);
+  }, [isManagedReady, loadBranches, loadReview]);
 
   const reviewId = typeof review?.reviewId === 'string' && review.reviewId.trim() ? review.reviewId : null;
-  const canPublish = !loading && !publishing && !updating && Boolean(reviewId && selectedPaths.length && message.trim());
+  const canPublish = !loading && !publishing && !updating && !switchingBranch && Boolean(reviewId && selectedPaths.length && message.trim());
 
   async function pullLatest() {
-    if (updatingRef.current || publishingRef.current) return;
+    if (updatingRef.current || publishingRef.current || switchingBranchRef.current) return;
     updatingRef.current = true;
     setUpdating(true);
     setUpdateNotice(null);
@@ -497,6 +549,7 @@ export function GitDrawerModal({ project, activeDocPath, onClose, onStatusChange
     try {
       const response = await fetch(`${gitUrl}/update`, {
         method: 'POST',
+        mode: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: '{}'
       });
@@ -509,20 +562,72 @@ export function GitDrawerModal({ project, activeDocPath, onClose, onStatusChange
         throw new Error(data?.message || `Unable to pull latest upstream (${response.status}).`);
       }
       const shortSha = typeof data?.headSha === 'string' ? data.headSha.slice(0, 12) : '';
+      const syncWorkspace = data?.updated && onWorkingTreeChanged ? onWorkingTreeChanged : onStatusChanged;
+      await Promise.all([
+        syncWorkspace().catch(() => undefined),
+        loadReview(),
+        ...(isManagedReady ? [loadBranches()] : [])
+      ]);
+      updatingRef.current = false;
+      setUpdating(false);
       setUpdateNotice(
         data?.updated
           ? `Updated working copy to latest upstream${shortSha ? ` (${shortSha})` : ''}.`
           : `Already up to date${shortSha ? ` (${shortSha})` : ''}.`
       );
-      await Promise.all([
-        onStatusChanged().catch(() => undefined),
-        loadReview()
-      ]);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to pull latest upstream.');
     } finally {
       updatingRef.current = false;
       setUpdating(false);
+    }
+  }
+
+  async function handleSwitchBranch() {
+    const current = branchesData?.currentBranch || review?.status.branch || project.git.branch || '';
+    if (!targetBranch || targetBranch === current) return;
+    if (switchingBranchRef.current || updatingRef.current || publishingRef.current) return;
+    switchingBranchRef.current = true;
+    setSwitchingBranch(true);
+    setUpdateNotice(null);
+    setError(null);
+    try {
+      const response = await fetch(`${gitUrl}/branch`, {
+        method: 'POST',
+        mode: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ branch: targetBranch })
+      });
+      const data = (await response.json().catch(() => null)) as
+        | (Partial<GitSwitchBranchResult> & { message?: string })
+        | null;
+      if (!response.ok) {
+        if (response.status === 401 || response.status === 403) {
+          throw new Error('Switching branches requires publisher access. Ask your workspace operator.');
+        }
+        throw new Error(data?.message || `Unable to switch branch (${response.status}).`);
+      }
+      const nextBranch = typeof data?.branch === 'string' ? data.branch : targetBranch;
+      const shortSha = typeof data?.headSha === 'string' ? data.headSha.slice(0, 12) : '';
+      setPublished(null);
+      const syncWorkspace = onWorkingTreeChanged ?? onStatusChanged;
+      await Promise.all([
+        syncWorkspace().catch(() => undefined),
+        loadReview(),
+        loadBranches()
+      ]);
+      switchingBranchRef.current = false;
+      setSwitchingBranch(false);
+      setUpdateNotice(
+        data?.switched
+          ? `Switched working copy to branch ${nextBranch}${shortSha ? ` (${shortSha})` : ''}.`
+          : `Already on branch ${nextBranch}${shortSha ? ` (${shortSha})` : ''}.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to switch branch.');
+    } finally {
+      switchingBranchRef.current = false;
+      setSwitchingBranch(false);
     }
   }
 
@@ -589,6 +694,23 @@ export function GitDrawerModal({ project, activeDocPath, onClose, onStatusChange
   const status: ProjectGitStatusView = review?.status ?? projectStatus;
   const checkoutStatus = projectStatus.state ? projectStatus : status;
   const changedCount = review?.files.length ?? 0;
+  const currentBranch = branchesData?.currentBranch || status.branch || projectStatus.branch || '';
+  const remoteBranches = branchesData?.branches ?? [];
+  const currentBranchOnRemote = remoteBranches.some((item) => item.name === currentBranch);
+  const standardBranches = remoteBranches.filter((item) => !item.name.startsWith('focuswiki/'));
+  const proposalBranches = remoteBranches.filter((item) => item.name.startsWith('focuswiki/'));
+  const hasGroupedBranches = standardBranches.length > 0 && proposalBranches.length > 0;
+  const canSwitchBranch = Boolean(
+    isManagedReady &&
+    !loading &&
+    !branchesLoading &&
+    !switchingBranch &&
+    !publishing &&
+    !updating &&
+    targetBranch &&
+    targetBranch !== currentBranch &&
+    changedCount === 0
+  );
 
   function renderFileIcon(file: ChangeFileSummary) {
     if (file.status === 'added' || file.status === 'untracked') {
@@ -774,7 +896,7 @@ export function GitDrawerModal({ project, activeDocPath, onClose, onStatusChange
                 type="button"
                 className="btn btn-compact"
                 onClick={() => void pullLatest()}
-                disabled={loading || publishing || updating || changedCount > 0}
+                disabled={loading || publishing || updating || switchingBranch || changedCount > 0}
                 title={
                   changedCount > 0
                     ? 'Propose or discard local changes before pulling upstream updates'
@@ -792,8 +914,9 @@ export function GitDrawerModal({ project, activeDocPath, onClose, onStatusChange
                 setUpdateNotice(null);
                 void loadReview();
                 void onStatusChanged().catch(() => undefined);
+                if (isManagedReady) void loadBranches();
               }}
-              disabled={loading || publishing || updating}
+              disabled={loading || publishing || updating || switchingBranch}
             >
               <RefreshCw size={13} aria-hidden="true" />
               <span>New review</span>
@@ -802,7 +925,7 @@ export function GitDrawerModal({ project, activeDocPath, onClose, onStatusChange
               type="button"
               className="icon-btn panel-close-btn change-review-close-btn"
               onClick={dismiss}
-              disabled={publishing || updating}
+              disabled={publishing || updating || switchingBranch}
               aria-label="Close Git dialog"
               title="Close"
             >
@@ -810,6 +933,94 @@ export function GitDrawerModal({ project, activeDocPath, onClose, onStatusChange
             </button>
           </div>
         </div>
+
+        {isManagedReady && (
+          <div className="change-review-branch-bar" role="region" aria-label="Branch switcher">
+            <label className="change-branch-label" htmlFor="git-branch-select">
+              <GitBranch size={13} aria-hidden="true" />
+              <span>Branch</span>
+            </label>
+            <select
+              id="git-branch-select"
+              className="field-input change-branch-select"
+              aria-label="Select branch"
+              value={targetBranch || currentBranch}
+              onChange={(event) => setTargetBranch(event.target.value)}
+              disabled={branchesLoading || switchingBranch || publishing || updating}
+            >
+              {branchesData ? (
+                <>
+                  {currentBranch && !currentBranchOnRemote && (
+                    <option value={currentBranch}>{currentBranch} (current, not on remote)</option>
+                  )}
+                  {hasGroupedBranches ? (
+                    <>
+                      <optgroup label="Branches">
+                        {standardBranches.map((branch) => (
+                          <option key={branch.name} value={branch.name}>
+                            {formatBranchOptionLabel(branch)}
+                          </option>
+                        ))}
+                      </optgroup>
+                      <optgroup label="Proposal branches (focuswiki/*)">
+                        {proposalBranches.map((branch) => (
+                          <option key={branch.name} value={branch.name}>
+                            {formatBranchOptionLabel(branch)}
+                          </option>
+                        ))}
+                      </optgroup>
+                    </>
+                  ) : (
+                    remoteBranches.map((branch) => (
+                      <option key={branch.name} value={branch.name}>
+                        {formatBranchOptionLabel(branch)}
+                      </option>
+                    ))
+                  )}
+                </>
+              ) : (
+                <option value={currentBranch}>
+                  {branchesLoading ? `${currentBranch || 'Branch'} (loading branches…)` : currentBranch}
+                </option>
+              )}
+            </select>
+            <button
+              type="button"
+              className="btn btn-compact"
+              onClick={() => void handleSwitchBranch()}
+              disabled={!canSwitchBranch}
+              title={
+                changedCount > 0
+                  ? 'Propose or discard local changes before switching branches'
+                  : targetBranch === currentBranch
+                    ? 'Already on this branch'
+                    : `Switch working copy to ${targetBranch}`
+              }
+            >
+              <span>{switchingBranch ? 'Switching…' : 'Switch branch'}</span>
+            </button>
+            <button
+              type="button"
+              className="icon-btn change-branch-refresh-btn"
+              onClick={() => void loadBranches()}
+              disabled={branchesLoading || switchingBranch || publishing || updating}
+              aria-label="Refresh branch list"
+              title="Refresh remote branches"
+            >
+              <RefreshCw size={13} aria-hidden="true" />
+            </button>
+            {branchesError && (
+              <span className="change-branch-error" role="status">
+                {branchesError}
+              </span>
+            )}
+            {!branchesError && changedCount > 0 && targetBranch && targetBranch !== currentBranch && (
+              <span className="change-branch-hint">
+                Propose or discard local changes before switching branches.
+              </span>
+            )}
+          </div>
+        )}
 
         {updateNotice && (
           <div className="notice-banner change-review-banner" role="status">

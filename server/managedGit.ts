@@ -1,8 +1,14 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { GitChangedFile, ProjectGitStatus } from '../shared/types.js';
-import { validCheckoutFile, validProjectFile, type EnrolledProject } from './enrollment.js';
+import type {
+  GitBranchesResult,
+  GitBranchSummary,
+  GitChangedFile,
+  GitSwitchBranchResult,
+  ProjectGitStatus
+} from '../shared/types.js';
+import { validBranch, validCheckoutFile, validProjectFile, type EnrolledProject } from './enrollment.js';
 import { GitRpcError, isGitSha, type GitUpdateResult, type ProposalContext, type ProposalService } from './gitProtocol.js';
 import { hasWorkingTree, unavailableGitStatus } from './projectRegistry.js';
 import { createLogger, sanitizeLogText } from './logger.js';
@@ -11,6 +17,7 @@ const log = createLogger('focuswiki-git');
 const MAX_GIT_OUTPUT = 8 * 1024 * 1024;
 const MAX_GIT_STDERR = 4 * 1024;
 const MAX_CHANGED_FILES = 100;
+const MAX_REMOTE_BRANCHES = 500;
 const FETCH_RETRY_MS = 60_000;
 const STATUS_INTERVAL_MS = 5_000;
 const GIT_PATH = '/usr/bin/git';
@@ -176,6 +183,7 @@ export class ManagedRepository {
   private lastErrorKey?: string;
   private lastErrorMessage?: string;
   private wasReady = false;
+  private activeBranch: string;
   private readonly context: ProposalContext;
   private readonly metadataDir: string;
   private readonly workingStage: string;
@@ -183,6 +191,7 @@ export class ManagedRepository {
 
   constructor(private readonly project: EnrolledProject, private readonly reposDir: string,
               stateDir: string, private readonly proposal?: ProposalService) {
+    this.activeBranch = project.branch;
     this.status = unavailableGitStatus(project, 'pending');
     this.metadataDir = path.join(stateDir, project.id);
     this.workingStage = path.join(reposDir, '.staging', project.id);
@@ -205,7 +214,7 @@ export class ManagedRepository {
     if (!exists(this.installedFile) || exists(this.workingStage) || !hasWorkingTree(this.context.workTree)) {
       throw new GitRpcError('git_not_ready');
     }
-    return { ...this.context };
+    return { ...this.context, branch: this.activeBranch };
   }
 
   async refresh(signal: AbortSignal): Promise<void> {
@@ -316,6 +325,142 @@ export class ManagedRepository {
     return { ...result, status: this.status };
   }
 
+  /** Lists remote branches available on the enrolled repository. */
+  async listBranches(signal: AbortSignal): Promise<GitBranchesResult> {
+    this.proposalContext();
+    if (!this.proposal) throw new GitRpcError('git_unavailable', 'Proposal service is unavailable.');
+    const token = await this.proposal.getRepoToken(
+      { ...this.context, workTree: this.context.workTree, branch: 'focuswiki/bootstrap' },
+      'read'
+    );
+    signal.throwIfAborted();
+    const raw = await this.git(
+      ['ls-remote', '--heads', '--', this.context.remote],
+      signal,
+      { token, remote: this.context.remote }
+    );
+    const seen = new Map<string, string>();
+    for (const line of raw.split(/\r?\n/)) {
+      if (!line) continue;
+      const tab = line.indexOf('\t');
+      if (tab <= 0) continue;
+      const sha = line.slice(0, tab).trim();
+      const ref = line.slice(tab + 1).trim();
+      if (!isGitSha(sha) || !ref.startsWith('refs/heads/')) continue;
+      const name = ref.slice('refs/heads/'.length);
+      if (!validBranch(name) || seen.has(name)) continue;
+      seen.set(name, sha);
+    }
+
+    const defaultBranch = this.project.branch;
+    const currentBranch = this.activeBranch;
+    const rank = (name: string): number => {
+      if (name === defaultBranch) return 0;
+      if (name === currentBranch) return 1;
+      return name.startsWith('focuswiki/') ? 3 : 2;
+    };
+    const sortedNames = [...seen.keys()].sort((a, b) => {
+      const diff = rank(a) - rank(b);
+      return diff !== 0 ? diff : a.localeCompare(b);
+    });
+    const branches: GitBranchSummary[] = sortedNames.slice(0, MAX_REMOTE_BRANCHES).map((name) => ({
+      name,
+      sha: seen.get(name)!,
+      isCurrent: name === currentBranch,
+      isDefault: name === defaultBranch
+    }));
+
+    return { currentBranch, defaultBranch, branches };
+  }
+
+  /** Switches a clean managed checkout to another remote branch on the enrolled repository. */
+  async switchBranch(targetBranch: string, signal: AbortSignal): Promise<GitSwitchBranchResult> {
+    if (!validBranch(targetBranch)) {
+      throw new GitRpcError('invalid_git_request', 'Invalid branch name.');
+    }
+    this.proposalContext();
+    const previousBranch = this.activeBranch;
+    const previousHead = (await this.git(['rev-parse', '--verify', this.localRefFor(previousBranch) + '^{commit}'], signal)).trim();
+    if (!isGitSha(previousHead)) {
+      throw new GitRpcError('git_not_ready', 'Could not resolve current branch commit.');
+    }
+    if (targetBranch === previousBranch) {
+      await this.inspect(signal);
+      return {
+        switched: false,
+        previousBranch,
+        branch: previousBranch,
+        previousSha: previousHead,
+        headSha: previousHead,
+        status: this.status
+      };
+    }
+
+    await this.assertCleanWorkTree(signal);
+    if (!this.proposal) throw new GitRpcError('git_unavailable', 'Proposal service is unavailable.');
+    const token = await this.proposal.getRepoToken(
+      { ...this.context, workTree: this.context.workTree, branch: 'focuswiki/bootstrap' },
+      'read'
+    );
+    signal.throwIfAborted();
+
+    const targetLocalRef = this.localRefFor(targetBranch);
+    const targetRemoteRef = this.remoteRefFor(targetBranch);
+    try {
+      await this.git([
+        'fetch', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head', '--no-auto-maintenance',
+        '--', this.context.remote, `+${targetLocalRef}:${targetRemoteRef}`
+      ], signal, { token, remote: this.context.remote });
+    } catch (err) {
+      if (err instanceof GitRpcError && err.code === 'git_operation_failed' &&
+          /couldn't find remote ref|remote ref does not exist|no such ref/i.test(err.detail ?? '')) {
+        throw new GitRpcError('git_branch_not_found', err.detail);
+      }
+      throw err;
+    }
+
+    const targetHead = (await this.git(['rev-parse', '--verify', `${targetRemoteRef}^{commit}`], signal)).trim();
+    if (!isGitSha(targetHead)) {
+      throw new GitRpcError('git_branch_not_found', `Remote ref ${targetRemoteRef} did not resolve to a commit.`);
+    }
+
+    const targetPaths = await this.validateTree(targetHead, signal);
+    await this.assertNoIgnoredCollision(previousHead, targetHead, targetPaths, signal);
+    await this.assertCleanWorkTree(signal);
+    signal.throwIfAborted();
+
+    try {
+      await this.git(['read-tree', '-m', '-u', previousHead, targetHead], signal);
+    } catch (err) {
+      throw new GitRpcError('git_dirty_worktree', describeError(err));
+    }
+    await this.git(['update-ref', targetLocalRef, targetHead], signal);
+    await this.git(['symbolic-ref', 'HEAD', targetLocalRef], signal);
+    this.writeActiveBranch(targetBranch);
+    this.activeBranch = targetBranch;
+    this.fetchedAt = new Date().toISOString();
+    this.fetchState = 'current';
+    this.lastErrorMessage = undefined;
+    this.nextFetch = Date.now() + FETCH_RETRY_MS;
+    this.nextStatus = Date.now() + STATUS_INTERVAL_MS;
+
+    await this.inspect(signal);
+    log.info('Switched managed repository branch', {
+      project: this.project.id,
+      from: previousBranch,
+      to: targetBranch,
+      head: targetHead.slice(0, 12)
+    });
+    return {
+      switched: true,
+      previousBranch,
+      branch: targetBranch,
+      previousSha: previousHead,
+      headSha: targetHead,
+      status: this.status
+    };
+  }
+
   private async fetchRemote(signal: AbortSignal, onPhase?: (phase: string) => void): Promise<void> {
     onPhase?.('token');
     if (!this.proposal) throw new GitRpcError('git_unavailable', 'Proposal service is unavailable.');
@@ -336,7 +481,7 @@ export class ManagedRepository {
     this.fetchedAt = new Date().toISOString();
     this.fetchState = 'current';
     this.lastErrorMessage = undefined;
-    log.debug('Fetched remote branch', { project: this.project.id, branch: this.context.branch });
+    log.debug('Fetched remote branch', { project: this.project.id, branch: this.activeBranch });
   }
 
   private get binding(): string {
@@ -347,12 +492,48 @@ export class ManagedRepository {
     return path.join(this.metadataDir, 'checkout-prepared');
   }
 
+  private get activeBranchFile(): string {
+    return path.join(this.metadataDir, 'active-branch.json');
+  }
+
+  private localRefFor(branch: string): string {
+    return `refs/heads/${branch}`;
+  }
+
+  private remoteRefFor(branch: string): string {
+    return `refs/remotes/origin/${branch}`;
+  }
+
   private get localRef(): string {
-    return `refs/heads/${this.context.branch}`;
+    return this.localRefFor(this.activeBranch);
   }
 
   private get remoteRef(): string {
-    return `refs/remotes/origin/${this.context.branch}`;
+    return this.remoteRefFor(this.activeBranch);
+  }
+
+  private readPersistedActiveBranch(): string {
+    const stat = fs.lstatSync(this.activeBranchFile, { throwIfNoEntry: false });
+    if (!stat) return this.project.branch;
+    if (!stat.isFile() || stat.uid !== process.geteuid!() || (stat.mode & 0o077)) {
+      throw new GitRpcError('git_not_ready', 'Managed active branch metadata has unsafe ownership or permissions.');
+    }
+    let parsed: { branch?: unknown } | null = null;
+    try {
+      parsed = JSON.parse(fs.readFileSync(this.activeBranchFile, 'utf8')) as { branch?: unknown } | null;
+    } catch {
+      throw new GitRpcError('git_not_ready', 'Managed active branch metadata is corrupt.');
+    }
+    if (!parsed || typeof parsed !== 'object' || !validBranch(parsed.branch)) {
+      throw new GitRpcError('git_not_ready', 'Managed active branch metadata is invalid.');
+    }
+    return parsed.branch;
+  }
+
+  private writeActiveBranch(branch: string): void {
+    const tmp = path.join(this.metadataDir, `.active-branch.${process.pid}.tmp`);
+    fs.writeFileSync(tmp, JSON.stringify({ branch }), { mode: 0o600 });
+    fs.renameSync(tmp, this.activeBranchFile);
   }
 
   private canResetUninstalledBinding(): boolean {
@@ -412,12 +593,15 @@ export class ManagedRepository {
     } catch {
       throw new GitRpcError('git_not_ready', `Managed Git HEAD file is missing in ${this.context.gitDir}.`);
     }
-    if (head !== `ref: ${this.localRef}\n`) {
+    const expectedBranch = this.readPersistedActiveBranch();
+    const expectedLocalRef = this.localRefFor(expectedBranch);
+    if (head !== `ref: ${expectedLocalRef}\n`) {
       throw new GitRpcError(
         'git_not_ready',
-        `Managed Git HEAD (${head.trim() || '<empty>'}) does not match enrolled branch ref (ref: ${this.localRef}).`
+        `Managed Git HEAD (${head.trim() || '<empty>'}) does not match expected branch ref (ref: ${expectedLocalRef}).`
       );
     }
+    this.activeBranch = expectedBranch;
   }
 
   private async initialize(signal: AbortSignal): Promise<void> {
@@ -521,16 +705,7 @@ export class ManagedRepository {
     }
   }
 
-  private async fastForward(signal: AbortSignal): Promise<{ updated: boolean; previousSha: string; headSha: string }> {
-    const localHead = (await this.git(['rev-parse', '--verify', this.localRef + '^{commit}'], signal)).trim();
-    const remoteHead = (await this.git(['rev-parse', '--verify', this.remoteRef + '^{commit}'], signal)).trim();
-    if (!isGitSha(localHead) || !isGitSha(remoteHead)) {
-      throw new GitRpcError('git_not_ready', 'Could not resolve local or remote branch commit.');
-    }
-    if (localHead === remoteHead) {
-      return { updated: false, previousSha: localHead, headSha: localHead };
-    }
-
+  private async assertCleanWorkTree(signal: AbortSignal): Promise<void> {
     try {
       await this.git(['update-index', '-q', '--refresh'], signal);
     } catch {
@@ -542,6 +717,19 @@ export class ManagedRepository {
     if (porcelain.length > 0) {
       throw new GitRpcError('git_dirty_worktree', 'Working copy has local changes.');
     }
+  }
+
+  private async fastForward(signal: AbortSignal): Promise<{ updated: boolean; previousSha: string; headSha: string }> {
+    const localHead = (await this.git(['rev-parse', '--verify', this.localRef + '^{commit}'], signal)).trim();
+    const remoteHead = (await this.git(['rev-parse', '--verify', this.remoteRef + '^{commit}'], signal)).trim();
+    if (!isGitSha(localHead) || !isGitSha(remoteHead)) {
+      throw new GitRpcError('git_not_ready', 'Could not resolve local or remote branch commit.');
+    }
+    if (localHead === remoteHead) {
+      return { updated: false, previousSha: localHead, headSha: localHead };
+    }
+
+    await this.assertCleanWorkTree(signal);
 
     try {
       await this.git(['merge-base', '--is-ancestor', localHead, remoteHead], signal);
@@ -561,7 +749,7 @@ export class ManagedRepository {
     await this.git(['update-ref', this.localRef, remoteHead, localHead], signal);
     log.info('Fast-forwarded managed repository', {
       project: this.project.id,
-      branch: this.context.branch,
+      branch: this.activeBranch,
       from: localHead.slice(0, 12),
       to: remoteHead.slice(0, 12)
     });
@@ -610,7 +798,8 @@ export class ManagedRepository {
     this.status = {
       state: 'ready',
       checkedAt: new Date().toISOString(),
-      branch: this.context.branch,
+      branch: this.activeBranch,
+      enrolledBranch: this.project.branch,
       remoteUrl: this.context.remote,
       remoteName: 'origin',
       headSha,
@@ -627,7 +816,7 @@ export class ManagedRepository {
     if (!this.wasReady || (this.fetchState === 'current' && !this.lastErrorMessage && this.lastErrorKey)) {
       log.info('Managed repository ready', {
         project: this.project.id,
-        branch: this.context.branch,
+        branch: this.activeBranch,
         head: headSha.slice(0, 12),
         fetchState: this.fetchState
       });
@@ -644,7 +833,7 @@ export class ManagedRepository {
     this.lastErrorKey = key;
     log.warn('Managed repository sync failed', {
       project: this.project.id,
-      branch: this.context.branch,
+      branch: this.activeBranch,
       remote: this.context.remote,
       phase,
       reason: sanitizedReason
@@ -655,6 +844,8 @@ export class ManagedRepository {
     if (state === 'unavailable') this.wasReady = false;
     this.status = {
       ...unavailableGitStatus(this.project, state),
+      branch: this.activeBranch,
+      enrolledBranch: this.project.branch,
       fetchState: this.fetchState,
       fetchedAt: this.fetchedAt,
       ...(this.lastErrorMessage ? { lastError: this.lastErrorMessage } : {})

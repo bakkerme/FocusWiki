@@ -1017,7 +1017,7 @@ async function remoteTip(ctx: Enrollment, token: string, branch: string, optiona
 async function managedBaseBranch(ctx: Enrollment): Promise<string> {
   const ref = (await localGit(ctx, ['symbolic-ref', 'HEAD'])).toString().trim();
   const branch = ref.slice('refs/heads/'.length);
-  if (!ref.startsWith('refs/heads/') || !validBranch(branch) || branch.startsWith('focuswiki/')) {
+  if (!ref.startsWith('refs/heads/') || !validBranch(branch) || branch === ctx.branch) {
     throw new ProposalError('Invalid managed base branch.');
   }
   return branch;
