@@ -3,8 +3,8 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { chromium } from 'playwright';
-import { describe, expect, it } from 'vitest';
+import { chromium, type Browser, type Page } from 'playwright';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createHubApp } from '../server/app.js';
 import { parseMarkdownReviewBlocks } from '../shared/changeReview.js';
 
@@ -19,12 +19,31 @@ const USER_NETWORK_DIAGRAM = `flowchart LR
     Tailscale["Tailscale overlay"] -. encrypted paths .-> Servers
     Tailscale -. HTTPS .-> Forgejo["Forgejo sidecar\\non ASUSTOR"]`;
 
+const INITIAL_DOC = [
+  '# Home Network Topology',
+  '',
+  'Primary LAN topology and Tailscale overlay routing.',
+  '',
+  '```mermaid',
+  USER_NETWORK_DIAGRAM,
+  '```',
+  '',
+  'Closing operations note.',
+  ''
+].join('\n');
+
 function resolveChromiumExecutablePath(): string | undefined {
   if (fs.existsSync(chromium.executablePath())) return undefined;
   for (const candidate of ['/usr/bin/chromium', '/usr/bin/google-chrome-stable', '/usr/bin/google-chrome']) {
     if (fs.existsSync(candidate)) return candidate;
   }
   return undefined;
+}
+
+async function waitForLayoutFrame(page: Page): Promise<void> {
+  await page.evaluate(
+    () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+  );
 }
 
 describe('Mermaid diagram rendering, editing, and inert review', () => {
@@ -37,48 +56,39 @@ describe('Mermaid diagram rendering, editing, and inert review', () => {
     expect(JSON.stringify(blocks)).not.toContain('<svg');
   });
 
-  it('renders Mermaid diagrams in read/edit modes, supports editing, error recovery, toolbar insert, and dark theme', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'focuswiki-mermaid-browser-'));
-    const repo = path.join(root, 'repo');
-    fs.mkdirSync(repo, { recursive: true });
-    const initialDoc = [
-      '# Home Network Topology',
-      '',
-      'Primary LAN topology and Tailscale overlay routing.',
-      '',
-      '```mermaid',
-      USER_NETWORK_DIAGRAM,
-      '```',
-      '',
-      'Closing operations note.',
-      ''
-    ].join('\n');
-    fs.writeFileSync(path.join(repo, 'README.md'), initialDoc, 'utf8');
+  describe('browser flows', () => {
+    let root = '';
+    let repo = '';
+    let hub: ReturnType<typeof createHubApp> | undefined;
+    let server: http.Server | undefined;
+    let base = '';
+    let browser: Browser | undefined;
+    let page: Page | undefined;
+    let pageErrors: string[] = [];
 
-    const hub = createHubApp({
-      projects: [
-        {
-          id: 'homelab',
-          name: 'Home Network Docs',
-          description: '',
-          rootPath: repo,
-          defaultDoc: 'README.md'
-        }
-      ],
-      clientDistDir: path.resolve('dist/client'),
-      enableWatcher: false
-    });
-    const server = http.createServer(hub.app);
-    let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+    beforeAll(async () => {
+      root = fs.mkdtempSync(path.join(os.tmpdir(), 'focuswiki-mermaid-browser-'));
+      repo = path.join(root, 'repo');
+      fs.mkdirSync(repo, { recursive: true });
+      fs.writeFileSync(path.join(repo, 'README.md'), INITIAL_DOC, 'utf8');
 
-    const screenshotDir = process.env.FOCUSWIKI_MERMAID_SCREENSHOT_DIR;
-    if (screenshotDir) {
-      fs.mkdirSync(screenshotDir, { recursive: true });
-    }
+      hub = createHubApp({
+        projects: [
+          {
+            id: 'homelab',
+            name: 'Home Network Docs',
+            description: '',
+            rootPath: repo,
+            defaultDoc: 'README.md'
+          }
+        ],
+        clientDistDir: path.resolve('dist/client'),
+        enableWatcher: false
+      });
+      server = http.createServer(hub.app);
+      await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+      base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
-    try {
-      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-      const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
       const channel =
         process.platform === 'linux' && process.env.RUNNER_ENVIRONMENT === 'github-hosted'
           ? 'chrome'
@@ -89,19 +99,41 @@ describe('Mermaid diagram rendering, editing, and inert review', () => {
         channel,
         executablePath: channel ? undefined : resolveChromiumExecutablePath()
       });
-      const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
-      const consoleErrors: string[] = [];
-      page.on('pageerror', (err) => consoleErrors.push(err.message));
+    }, 45000);
 
+    beforeEach(async () => {
+      fs.writeFileSync(path.join(repo, 'README.md'), INITIAL_DOC, 'utf8');
+      pageErrors = [];
+      page = await browser!.newPage({ viewport: { width: 1280, height: 860 } });
+      page.on('pageerror', (err) => pageErrors.push(err.message));
       await page.goto(base, { waitUntil: 'networkidle' });
-
-      // 1. Read mode renders the user's exact flowchart diagram cleanly as SVG
-      const diagramWrapper = page.locator('.mermaid-block-wrapper').first();
-      await diagramWrapper.waitFor({ state: 'visible', timeout: 15000 });
       await page.locator('.mermaid-block-wrapper[data-mermaid-status="ready"] svg').first().waitFor({
         state: 'visible',
         timeout: 15000
       });
+    });
+
+    afterEach(async () => {
+      const currentErrors = [...pageErrors];
+      await page?.close();
+      page = undefined;
+      expect(currentErrors).toEqual([]);
+    });
+
+    afterAll(async () => {
+      await browser?.close();
+      if (server) {
+        await new Promise<void>((resolve) => server!.close(() => resolve()));
+      }
+      await hub?.close();
+      if (root) {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it('renders Mermaid diagrams in Read mode with source inspection, zoom toggle, and no responsive overflow', async () => {
+      const activePage = page!;
+      const diagramWrapper = activePage.locator('.mermaid-block-wrapper').first();
 
       const svgText = await diagramWrapper.locator('.mermaid-svg-host svg').textContent();
       expect(svgText).toContain('MikroTik router');
@@ -110,17 +142,7 @@ describe('Mermaid diagram rendering, editing, and inert review', () => {
       expect(svgText).toContain('Forgejo sidecar');
       expect(svgText).toContain('encrypted paths');
 
-      // Verify no horizontal document overflow at desktop
-      const desktopOverflow = await page.evaluate(
-        () => document.documentElement.scrollWidth - document.documentElement.clientWidth
-      );
-      expect(desktopOverflow).toBeLessThanOrEqual(1);
-
-      if (screenshotDir) {
-        await page.screenshot({ path: path.join(screenshotDir, '01-desktop-read-light.png') });
-      }
-
-      // 2. Toggle Source inspection in Read mode
+      // Source inspection toggle in Read mode
       await diagramWrapper.getByRole('button', { name: 'Source' }).click();
       expect(await diagramWrapper.locator('.mermaid-source-readonly').textContent()).toContain(
         'MikroTik router'
@@ -128,57 +150,44 @@ describe('Mermaid diagram rendering, editing, and inert review', () => {
       await diagramWrapper.getByRole('button', { name: 'Hide source' }).click();
       expect(await diagramWrapper.locator('.mermaid-source-readonly').count()).toBe(0);
 
-      // 3. Toggle Actual size / Fit to column width
+      // Actual size / Fit to column width toggle
       await diagramWrapper.getByRole('button', { name: 'View diagram at actual size' }).click();
       expect(await diagramWrapper.getAttribute('class')).toContain('is-actual-size');
       await diagramWrapper.getByRole('button', { name: 'Fit diagram to column width' }).click();
       expect(await diagramWrapper.getAttribute('class')).not.toContain('is-actual-size');
 
-      // 4. Check responsive viewports (phone portrait & short landscape) have no page horizontal overflow
-      await page.setViewportSize({ width: 390, height: 844 });
-      await page.waitForTimeout(120);
-      const mobileOverflow = await page.evaluate(
-        () => document.documentElement.scrollWidth - document.documentElement.clientWidth
-      );
-      expect(mobileOverflow).toBeLessThanOrEqual(1);
-      if (screenshotDir) {
-        await page.screenshot({ path: path.join(screenshotDir, '02-mobile-portrait-read.png') });
+      // Responsive viewports have no horizontal document overflow
+      for (const viewport of [
+        { width: 1280, height: 860 },
+        { width: 390, height: 844 },
+        { width: 844, height: 390 }
+      ]) {
+        await activePage.setViewportSize(viewport);
+        await waitForLayoutFrame(activePage);
+        const overflow = await activePage.evaluate(
+          () => document.documentElement.scrollWidth - document.documentElement.clientWidth
+        );
+        expect(overflow).toBeLessThanOrEqual(1);
       }
+    });
 
-      await page.setViewportSize({ width: 844, height: 390 });
-      await page.waitForTimeout(120);
-      const landscapeOverflow = await page.evaluate(
-        () => document.documentElement.scrollWidth - document.documentElement.clientWidth
-      );
-      expect(landscapeOverflow).toBeLessThanOrEqual(1);
-      if (screenshotDir) {
-        await page.screenshot({ path: path.join(screenshotDir, '03-short-landscape-read.png') });
-      }
+    it('supports live source editing, syntax error recovery, toolbar insertion, and immediate Ctrl+S save from the diagram textarea', async () => {
+      const activePage = page!;
+      const diagramWrapper = activePage.locator('.mermaid-block-wrapper').first();
 
-      await page.setViewportSize({ width: 1280, height: 860 });
-
-      // 5. Switch to Edit mode and test live editing, syntax error banner, recovery, and save
-      await page.getByRole('button', { name: 'Edit' }).first().click();
+      await activePage.getByRole('button', { name: 'Edit' }).first().click();
       await diagramWrapper.getByRole('button', { name: 'Edit source' }).click();
       const textarea = diagramWrapper.getByRole('textbox', { name: 'Mermaid diagram source' });
       await textarea.waitFor({ state: 'visible' });
 
-      if (screenshotDir) {
-        await page.screenshot({ path: path.join(screenshotDir, '04-desktop-edit-source.png') });
-      }
-
-      // Introduce a syntax error -> must show visible role="alert" banner and keep source editable
+      // Introduce a syntax error -> visible role="alert" banner while keeping source editable
       await textarea.fill('flowchart LR\n    A --> [broken syntax');
       const alertBanner = diagramWrapper.locator('[role="alert"]');
       await alertBanner.waitFor({ state: 'visible', timeout: 10000 });
       expect(await alertBanner.textContent()).toContain('Mermaid syntax error');
       expect(await textarea.isVisible()).toBe(true);
 
-      if (screenshotDir) {
-        await page.screenshot({ path: path.join(screenshotDir, '05-desktop-edit-error.png') });
-      }
-
-      // Recover with updated valid syntax
+      // Recover with valid updated syntax
       const updatedDiagram = USER_NETWORK_DIAGRAM.replace('TP-Link device', 'TP-Link Switch');
       await textarea.fill(updatedDiagram);
       await diagramWrapper.locator('.mermaid-svg-host svg').waitFor({ state: 'visible', timeout: 10000 });
@@ -188,41 +197,83 @@ describe('Mermaid diagram rendering, editing, and inert review', () => {
       );
 
       // Insert a second Mermaid diagram via the editor toolbar
-      await page.getByRole('button', { name: 'Insert Mermaid diagram' }).click();
-      expect(await page.locator('.mermaid-block-wrapper').count()).toBe(2);
-      await page
+      await activePage.getByRole('button', { name: 'Insert Mermaid diagram' }).click();
+      expect(await activePage.locator('.mermaid-block-wrapper').count()).toBe(2);
+      await activePage
         .locator('.mermaid-block-wrapper[data-mermaid-status="ready"] svg')
         .nth(1)
         .waitFor({ state: 'visible', timeout: 10000 });
 
-      // Save changes and verify Markdown on disk
-      await page.keyboard.press('Control+s');
-      await page.waitForTimeout(450);
-      const savedOnDisk = fs.readFileSync(path.join(repo, 'README.md'), 'utf8');
-      expect(savedOnDisk).toContain('```mermaid');
-      expect(savedOnDisk).toContain('TP-Link Switch');
-      expect(savedOnDisk).toContain('Closing operations note.');
+      // Ensure focus is inside the Mermaid source textarea when pressing Ctrl+S
+      // and verify the shortcut is intercepted and triggers an immediate PUT save
+      await textarea.focus();
+      await activePage.evaluate(() => {
+        (window as unknown as { __ctrlSPrevented?: boolean }).__ctrlSPrevented = false;
+        const onKeyDown = (event: KeyboardEvent) => {
+          if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+            (window as unknown as { __ctrlSPrevented?: boolean }).__ctrlSPrevented =
+              event.defaultPrevented;
+            window.removeEventListener('keydown', onKeyDown);
+          }
+        };
+        window.addEventListener('keydown', onKeyDown);
+      });
 
-      // 6. Verify dark mode re-renders diagrams cleanly
-      await page.evaluate(() => {
+      const [saveResponse] = await Promise.all([
+        activePage.waitForResponse(
+          (res) => res.request().method() === 'PUT' && res.url().includes('/api/projects/homelab/doc'),
+          { timeout: 5000 }
+        ),
+        activePage.keyboard.press('Control+s')
+      ]);
+      expect(saveResponse.ok()).toBe(true);
+      expect(
+        await activePage.evaluate(
+          () => (window as unknown as { __ctrlSPrevented?: boolean }).__ctrlSPrevented
+        )
+      ).toBe(true);
+      await activePage.locator('[data-save-state="saved"]').waitFor({ state: 'attached', timeout: 5000 });
+
+      const savedOnDisk = fs.readFileSync(path.join(repo, 'README.md'), 'utf8');
+      expect((savedOnDisk.match(/```mermaid/g) ?? []).length).toBe(2);
+      expect(savedOnDisk).toContain('TP-Link Switch');
+      expect(savedOnDisk).toContain('Start["Start"] --> Next["Next step"]');
+      expect(savedOnDisk).toContain('Closing operations note.');
+    });
+
+    it('re-renders Mermaid SVG with the dark theme palette when data-theme changes to dark', async () => {
+      const activePage = page!;
+      const svgLocator = activePage.locator('.mermaid-block-wrapper .mermaid-svg-host svg').first();
+
+      const lightSvgId = await svgLocator.getAttribute('id');
+      const lightSvgHtml = await activePage
+        .locator('.mermaid-block-wrapper .mermaid-svg-host')
+        .first()
+        .innerHTML();
+      expect(lightSvgId).toBeTruthy();
+      expect(lightSvgHtml).toContain('#171717');
+
+      await activePage.evaluate(() => {
         document.documentElement.setAttribute('data-theme', 'dark');
         document.documentElement.style.colorScheme = 'dark';
       });
-      await page.waitForTimeout(250);
-      await page
-        .locator('.mermaid-block-wrapper[data-mermaid-status="ready"] svg')
-        .first()
-        .waitFor({ state: 'visible', timeout: 10000 });
-      if (screenshotDir) {
-        await page.screenshot({ path: path.join(screenshotDir, '06-desktop-dark-mode.png') });
-      }
 
-      expect(consoleErrors).toEqual([]);
-    } finally {
-      await browser?.close();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      await hub.close();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  }, 45000);
+      // Wait for Mermaid to render a genuinely new SVG rather than matching the existing light SVG
+      await activePage.waitForFunction(
+        (previousId) => {
+          const svg = document.querySelector('.mermaid-block-wrapper .mermaid-svg-host svg');
+          return Boolean(svg && svg.id && svg.id !== previousId);
+        },
+        lightSvgId,
+        { timeout: 10000 }
+      );
+
+      const darkSvgHtml = await activePage
+        .locator('.mermaid-block-wrapper .mermaid-svg-host')
+        .first()
+        .innerHTML();
+      expect(darkSvgHtml).toContain('#f4f4f5');
+      expect(darkSvgHtml).toContain('#1f1f24');
+    });
+  });
 });
