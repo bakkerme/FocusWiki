@@ -175,6 +175,8 @@ export const VisualMarkdownEditor = forwardRef<VisualEditorHandle, Props>(
     imageContextRef.current = { projectSlug, docPath: docPath ?? '' };
     const navigationRef = useRef({ docPath: docPath ?? '', onNavigateDoc });
     navigationRef.current = { docPath: docPath ?? '', onNavigateDoc };
+    const immediateSaveRef = useRef(onTriggerImmediateSave);
+    immediateSaveRef.current = onTriggerImmediateSave;
     const [authoringPopover, setAuthoringPopover] = useState<'link' | 'image' | null>(null);
     const [urlInput, setUrlInput] = useState('');
     const [imageAlt, setImageAlt] = useState('');
@@ -262,9 +264,16 @@ export const VisualMarkdownEditor = forwardRef<VisualEditorHandle, Props>(
       },
       editorProps: {
         handleKeyDown(_view, event) {
-          if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
+          if (
+            (event.metaKey || event.ctrlKey) &&
+            !event.altKey &&
+            !event.shiftKey &&
+            event.key.toLowerCase() === 's'
+          ) {
             event.preventDefault();
-            onTriggerImmediateSave();
+            if (!event.repeat) {
+              immediateSaveRef.current();
+            }
             return true;
           }
           if (event.altKey && event.key.toLowerCase() === 'c') {

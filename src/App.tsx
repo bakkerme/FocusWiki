@@ -589,6 +589,41 @@ export function App() {
     [performSave]
   );
 
+  const triggerImmediateSave = useCallback(() => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    if (saveStateRef.current === 'conflict') {
+      if (lastConflictPayloadRef.current) {
+        setConflictData({ ...lastConflictPayloadRef.current });
+      }
+      return;
+    }
+    void performSave(liveMdRef.current, false);
+  }, [performSave]);
+
+  // Handle Ctrl+S / Cmd+S anywhere while editing (including NodeView inputs like Mermaid source textareas)
+  useEffect(() => {
+    if (workspaceMode === 'read' || stageInert) return;
+    const handleSaveShortcut = (event: KeyboardEvent) => {
+      if (
+        event.defaultPrevented ||
+        event.repeat ||
+        event.altKey ||
+        event.shiftKey ||
+        !(event.metaKey || event.ctrlKey) ||
+        event.key.toLowerCase() !== 's'
+      ) {
+        return;
+      }
+      event.preventDefault();
+      triggerImmediateSave();
+    };
+    window.addEventListener('keydown', handleSaveShortcut);
+    return () => window.removeEventListener('keydown', handleSaveShortcut);
+  }, [workspaceMode, stageInert, triggerImmediateSave]);
+
   // Live SSE listener for external file / bot edits
   useEffect(() => {
     let summaryTimer: number | undefined;
@@ -1371,7 +1406,7 @@ export function App() {
                 <button
                   type="button"
                   className="btn btn-compact save-now-btn"
-                  onClick={() => void performSave(liveMdRef.current, false)}
+                  onClick={triggerImmediateSave}
                 >
                   Save now
                 </button>
@@ -1550,7 +1585,7 @@ export function App() {
                   });
                 }
               }}
-              onTriggerImmediateSave={() => void performSave(liveMdRef.current, false)}
+              onTriggerImmediateSave={triggerImmediateSave}
             />
           ) : workspaceMode === 'source' && activeDocPath ? (
             <MarkdownSourceWorkspace
@@ -1559,7 +1594,7 @@ export function App() {
               threads={threads}
               onChangeMarkdown={scheduleAutosave}
               onOpenInsertEmbedModal={() => setEmbedModalOpen(true)}
-              onTriggerImmediateSave={() => void performSave(liveMdRef.current, false)}
+              onTriggerImmediateSave={triggerImmediateSave}
               onLocateThreadInRead={handleLocateThreadInRead}
             />
           ) : !initialLoaded ? (
